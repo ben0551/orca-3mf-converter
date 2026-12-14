@@ -91,6 +91,7 @@ const listeners = [];
 const timers = [];
 const errors = [];
 const doc = {
+  querySelectorAll() { return []; },
   getElementById: id => byId[id] || null,
   // Enough of an element for esc(): textContent in, escaped innerHTML out.
   createElement: () => {
@@ -189,8 +190,8 @@ must("a saved token is confirmed and never echoed back into the field", () => {
   assert(byId["token"].placeholder === "(saved)", byId["token"].placeholder);
   assert(byId["token"].value === "  tok-123  ",
          "the page rewrote the token field: " + JSON.stringify(byId["token"].value));
-  assert(byId["banner"].textContent.indexOf("Flashforge Creator 5 Pro") >= 0,
-         "the printer being converted for is not named: " + byId["banner"].textContent);
+  assert(byId["printerName"].textContent.indexOf("Flashforge Creator 5 Pro") >= 0,
+         "the printer being converted for is not named: " + byId["printerName"].textContent);
 });
 
 console.log("\nResolving a link");
@@ -333,6 +334,8 @@ must("a dropped .3mf is read and handed to the plugin", () => {
          "the payload is not the file's own bytes: " + msg.data);
 });
 must("anything that is not a .3mf is refused before it is sent", () => {
+  // Finish the preceding request before testing a new user action.
+  deliver({ type: "error", message: "Previous request ended" });
   sent.length = 0;
   byId["drop"].dispatch("drop", {
     preventDefault() {},
@@ -352,6 +355,7 @@ must("the drop zone highlights while a file is over it", () => {
   });
   assert(!byId["drop"].classList.contains("over"),
          "the highlight survived the drop");
+  deliver({ type: "error", message: "Previous request ended" });
 });
 must("choosing a file opens the picker", () => {
   var opened = false;
@@ -382,7 +386,7 @@ must("the report names the plates, the tools and the machine G-code", () => {
   var html = byId["report"].innerHTML;
   assert(html.indexOf("plate 1") >= 0, "no plate row: " + html);
   assert(html.indexOf("12.5 g") >= 0, "no filament weight: " + html);
-  assert(html.indexOf("tool 1") >= 0, "no tool row: " + html);
+  assert(html.indexOf("Slot 1") >= 0, "no tool row: " + html);
   assert(html.indexOf("Flashforge PLA") >= 0, "no filament profile: " + html);
   assert(html.indexOf("42 line") >= 0, "no G-code line count: " + html);
   assert(html.indexOf("G28") >= 0, "no G-code head: " + html);
@@ -533,6 +537,8 @@ must("any other key in the path box does nothing", () => {
   assert(sent.length === 0, "posted: " + JSON.stringify(sent));
 });
 must("the button still converts the path", () => {
+  // Finish the preceding request before testing a new user action.
+  deliver({ type: "error", message: "Previous request ended" });
   sent.length = 0;
   byId["convertPath"].dispatch("click");
   assert(sent.some(m => m.type === "convert_path"), "the button stopped working");

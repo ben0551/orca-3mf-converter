@@ -31,7 +31,9 @@ Author: Ben Fischer.  License: MIT.
 # ///
 
 import base64
+import csv
 import io
+import shutil
 import json
 import os
 import re
@@ -199,11 +201,7 @@ MW_INSTANCE_API = ("https://makerworld.com/api/v1/design-service/"
 BAMBU_DESIGN_API = "https://api.bambulab.com/v1/design-service/design/{design}"
 PROJECT_CONFIG = "Metadata/project_settings.config"
 
-# Keys holding one value per extruder. When the target printer and the project
-# disagree on how many there are, these must be resized to the project's count:
-# writing a 4-entry array into a 1-extruder project segfaults OrcaSlicer 2.4.2 on
-# load, and a stale `extruder_offset` from the designer's machine shifts the part.
-# The list is `PrintConfigDef::extruder_option_keys()`.
+# Per-tool values are sized together using the selected nozzle vector.
 EXTRUDER_KEYS = frozenset((
     "default_filament_profile", "default_nozzle_volume_type", "deretraction_speed",
     "extruder_colour", "extruder_offset", "extruder_printable_height",
@@ -414,19 +412,89 @@ def read_project_config(blob):
             names = archive.namelist()
             if PROJECT_CONFIG not in names:
                 return {}
-            return json.loads(archive.read(PROJECT_CONFIG).decode("utf-8", "replace"))
+            if any(n.lower().endswith(".gcode") for n in names):
+                raise MakerWorldError("This is a sliced file. Choose the original editable 3MF project.")
+            if "3D/3dmodel.model" not in names or names.count(PROJECT_CONFIG) != 1:
+                raise MakerWorldError("The 3MF is missing its model or has duplicate project settings.")
+            data = json.loads(archive.read(PROJECT_CONFIG).decode("utf-8-sig"))
+            if not isinstance(data, dict):
+                raise MakerWorldError("Invalid project settings.")
+            return data
     except (zipfile.BadZipFile, ValueError, KeyError) as exc:
         raise MakerWorldError("That file is not a readable .3mf project.") from exc
 
 
+VECTOR_KEYS = frozenset("""
+bed_exclude_area default_filament_profile default_nozzle_volume_type deretract_speed_extruder_change
+deretraction_speed extruder_bed_exclude_volumes extruder_colour extruder_max_nozzle_count
+extruder_offset extruder_printable_area extruder_printable_height extruder_type
+extruder_variant_list grab_length head_wrap_detect_zone hotend_cooling_rate
+hotend_heating_rate imex_mode_active_tools imex_mode_gcodes imex_mode_names
+long_retractions_when_cut machine_max_acceleration_e machine_max_acceleration_extruding machine_max_acceleration_retracting
+machine_max_acceleration_travel machine_max_acceleration_x machine_max_acceleration_y machine_max_acceleration_z
+machine_max_jerk_e machine_max_jerk_x machine_max_jerk_y machine_max_jerk_z
+machine_max_junction_deviation machine_max_speed_e machine_max_speed_x machine_max_speed_y
+machine_max_speed_z machine_min_extruding_rate machine_min_travel_rate max_layer_height
+min_layer_height nozzle_diameter nozzle_flush_dataset nozzle_type
+nozzle_volume parallel_printheads_bed_exclude_areas physical_extruder_map printable_area
+printer_extruder_id printer_extruder_variant retract_after_wipe retract_before_wipe
+retract_length_toolchange retract_lift_above retract_lift_below retract_lift_enforce
+retract_restart_extra retract_restart_extra_toolchange retract_when_changing_layer retraction_distances_when_cut
+retraction_length retraction_minimum_travel retraction_speed travel_slope
+upward_compatible_machine wipe wipe_distance wrapping_exclude_area
+z_hop z_hop_types
+""".split()) | EXTRUDER_KEYS
+STRING_VECTORS = frozenset("default_filament_profile extruder_colour extruder_variant_list printer_extruder_variant imex_mode_gcodes imex_mode_names upward_compatible_machine".split())
+
+
+def vector(key, value):
+    if (key == "nozzle_diameter" and isinstance(value, (list, tuple))
+            and len(value) == 1 and isinstance(value[0], str)):
+        value = value[0]
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if value is None or value == "":
+        return []
+    if not isinstance(value, str):
+        return [str(value)]
+    if value.startswith("["):
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, list):
+                return parsed
+        except ValueError:
+            pass
+    sep = ";" if key in STRING_VECTORS or ";" in value else ","
+    return next(csv.reader([value], delimiter=sep, skipinitialspace=True))
+
+
+def normalized(values):
+    result = dict(values)
+    for key, value in values.items():
+        if key in VECTOR_KEYS:
+            result[key] = vector(key, value)
+        elif key.endswith("_gcode") and isinstance(value, str):
+            result[key] = _plain_text(value)
+    return result
+
+
+def tool_count(values):
+    return len(vector("nozzle_diameter", values.get("nozzle_diameter"))) or 1
+
+
+def slot_count(project):
+    return max([1] + [len(project[k]) for k in ("filament_type", "filament_colour", "filament_settings_id")
+                      if isinstance(project.get(k), list)])
+
+
 def _fit_extruder(machine_value, project_value, count):
-    """Resize a per-extruder machine value to the project's extruder count."""
+    """Resize a per-extruder machine value to the target extruder count."""
     scalar = not isinstance(project_value, list)
     if isinstance(machine_value, list):
         if not machine_value:
             return machine_value
         sized = (machine_value[:count] if len(machine_value) >= count
-                 else [machine_value[0]] * count)
+                 else machine_value + [machine_value[-1]] * (count - len(machine_value)))
     else:
         sized = [machine_value] * count
     return sized[0] if (scalar and count == 1) else sized
@@ -442,8 +510,8 @@ def convert_project(project, machine_keys, machine_values, identity):
     if not project:
         raise MakerWorldError("This file carries no project settings, so there is "
                               "nothing to convert - it is geometry only.")
-    extruders = project.get("nozzle_diameter")
-    count = len(extruders) if isinstance(extruders, list) and extruders else 1
+    machine_values = normalized(machine_values)
+    count = tool_count(machine_values)
 
     out = dict(project)
     # A project can carry the designer's own connection settings. They are not
@@ -477,8 +545,8 @@ def convert_project(project, machine_keys, machine_values, identity):
                     dropped.append(key)
                 continue
             value = machine_values[key]
-            if key in EXTRUDER_KEYS:
-                value = _fit_extruder(value, project.get(key), count)
+            if key in EXTRUDER_KEYS and key != "default_filament_profile" and value:
+                value = _fit_extruder(value, [], count)
             out[key] = value
             # Counted whether or not it differs: the printer's answer is the one
             # that ends up in the file either way, and an audit that quietly omits
@@ -491,9 +559,30 @@ def convert_project(project, machine_keys, machine_values, identity):
     # The designer's extruder count against the printer's, which is the pairing a
     # user has to check: the tools are matched in order, and a mismatch is where
     # filament ends up on the wrong one.
-    source_count = len(project.get("nozzle_diameter") or []) or 1
-    target_count = len(machine_values.get("nozzle_diameter") or []) or source_count
+    source_count = tool_count(project)
+    target_count = count
     warnings = []
+    # Bambu Studio uses -1 for automatic raft expansion. Orca rejects it
+    # even when the project has no raft, so let Orca resolve its default.
+    if str(out.get("raft_first_layer_expansion")) in ("-1", "-1.0"):
+        out.pop("raft_first_layer_expansion")
+        if "raft_first_layer_expansion" in kept:
+            kept.remove("raft_first_layer_expansion")
+        dropped.append("raft_first_layer_expansion")
+        warnings.append({"level":"check", "message":"Automatic raft expansion (-1) was reset to the OrcaSlicer default."})
+    if out.get("ensure_vertical_shell_thickness") == "enabled":
+        out["ensure_vertical_shell_thickness"] = "ensure_all"
+        if "ensure_vertical_shell_thickness" in kept:
+            kept.remove("ensure_vertical_shell_thickness")
+        relabelled.append("ensure_vertical_shell_thickness")
+        warnings.append({"level":"note", "message":"Vertical shell thickness uses OrcaSlicer’s Ensure all setting."})
+    for field in ("filament_map", "filament_map_2"):
+        mapping = out.get(field)
+        if isinstance(mapping, list) and any(str(v).isdigit() and int(v) > count for v in mapping):
+            raise MakerWorldError("A filament uses a tool absent from the selected printer. Remap the project first.")
+    for index, (material, profile) in enumerate(zip(out.get("filament_type") or [], out.get("filament_settings_id") or []), 1):
+        if material and not material_matches(material, profile):
+            warnings.append({"level": "check", "message": f"Select a matching {material} preset for filament {index} before slicing."})
     if stripped:
         warnings.append({
             "level": "check",
@@ -553,7 +642,8 @@ SLICE_INFO = "Metadata/slice_info.config"
 # few hundred MB of model would be held in memory three times over. Real .3mf
 # files are a few MB; this guards against a mis-drop rather than being a limit
 # anyone reaches.
-MAX_UPLOAD_B64 = 128 * 1024 * 1024
+MAX_UPLOAD_BYTES = 96 * 1024 * 1024
+MAX_UPLOAD_B64 = 4 * ((MAX_UPLOAD_BYTES + 2) // 3)
 
 
 # The two characters a JSON-encoded preset value can start with.
@@ -628,7 +718,7 @@ def _per_tool(value, count):
 
 def filament_summary(config):
     """The filament each tool will print, as the converted project declares it."""
-    count = len(config.get("nozzle_diameter") or []) or 1
+    count = max(slot_count(config), tool_count(config))
     types = _per_tool(config.get("filament_type"), count)
     colours = _per_tool(config.get("filament_colour"), count)
     profiles = _per_tool(config.get("filament_settings_id"), count)
@@ -708,7 +798,8 @@ def rewrite_3mf(blob, config):
             if name == PROJECT_CONFIG:
                 zout.writestr(name, json.dumps(config, indent=4, sort_keys=True))
             else:
-                zout.writestr(name, zin.read(name))
+                with zin.open(name) as src, zout.open(name, "w") as dest:
+                    shutil.copyfileobj(src, dest, 1024 * 1024)
     return target.getvalue()
 
 
@@ -759,17 +850,43 @@ def machine_snapshot():
                 value = None
         if value is not None:
             values[key] = value
-    return keys, values, preset.name
+    return keys, normalized(values), preset.name
 
 
-def identity_for(printer_name, machine_values, project):
-    """Preset names the converted project should resolve against."""
-    filaments = project.get("filament_settings_id")
-    filament_count = len(filaments) if isinstance(filaments, list) and filaments else 1
+def material_matches(material, profile):
+    return bool(re.search(r"(?<![A-Z0-9])" + re.escape(str(material).upper()) + r"(?![A-Z0-9])",
+                          str(profile).upper()))
+
+
+def selected_filaments():
+    profiles = []
+    try:
+        for preset in orca.host.preset_bundle().current_filament_presets():
+            if preset and preset.name:
+                profiles.append((_plain_name(preset.config_value("filament_type")), preset.name))
+    except Exception:
+        pass
+    return profiles
+
+
+def identity_for(printer_name, machine_values, project, profiles=()):
+    count = slot_count(project)
     print_profile = machine_values.get("default_print_profile")
-    filament_profile = machine_values.get("default_filament_profile")
-    if isinstance(filament_profile, list):
-        filament_profile = _fit_extruder(filament_profile, filaments, filament_count)
+    defaults = vector("default_filament_profile", machine_values.get("default_filament_profile"))
+    original = _per_tool(project.get("filament_settings_id"), count)
+    filament_profile = []
+    for i, material in enumerate(_per_tool(project.get("filament_type"), count)):
+        candidates = [name for kind, name in profiles if kind and kind.casefold() == str(material).casefold()]
+        if i < len(profiles) and profiles[i][1] in candidates:
+            candidates.insert(0, profiles[i][1])
+        candidates += [name for name in defaults if material and material_matches(material, name)]
+        fallback = _plain_name(original[i])
+        if not material and defaults:
+            candidates.extend(name for name in defaults if any(
+                material_matches(kind, fallback) and material_matches(kind, name) for kind in ("PLA", "PETG", "ABS", "ASA", "TPU", "PCTG")))
+        if material and (not fallback or (not material_matches(material, fallback) and re.match(r"^Generic ", fallback, re.I))):
+            fallback = "Generic " + str(material)
+        filament_profile.append(candidates[0] if candidates else fallback)
     identity = {
         "printer_settings_id": printer_name,
         "printer_model": machine_values.get("printer_model"),
@@ -779,20 +896,25 @@ def identity_for(printer_name, machine_values, project):
     }
     if isinstance(print_profile, str) and print_profile:
         identity["print_settings_id"] = print_profile
-    if filament_profile:
+    if all(filament_profile):
         identity["filament_settings_id"] = filament_profile
     return identity
 
 
-def convert_3mf(blob):
+def convert_3mf(blob, snapshot=None):
     """Convert a MakerWorld/Bambu project to the selected printer.
 
     Returns (converted_bytes, report, printer_name).
     """
     project = read_project_config(blob)
-    keys, values, printer = machine_snapshot()
-    identity = identity_for(printer, values, project)
+    keys, values, printer, profiles = snapshot or (*machine_snapshot(), selected_filaments())
+    if not values.get("nozzle_diameter"):
+        raise MakerWorldError("No nozzle sizes were returned. Select a printer in Prepare and retry.")
+    identity = identity_for(printer, values, project, profiles)
     config, report = convert_project(project, keys, values, identity)
+    known = set(values.get("default_filament_profile") or []) | {name for _, name in profiles}
+    if any(name not in known for name in identity.get("filament_settings_id", [])):
+        report["warnings"].append({"level":"check", "message":"Some materials have no matching active preset. Verify the filament profiles before slicing."})
     report["printer"] = printer
     report["source_printer"] = project.get("printer_model") or "unknown"
     # What came out, not just how many keys moved. The plates are read from the
@@ -902,9 +1024,10 @@ def _handoff_windows(paths):
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     user32.GetPropW.restype = wintypes.HANDLE
     user32.GetPropW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
-    user32.SendMessageW.restype = ctypes.c_longlong
-    user32.SendMessageW.argtypes = [wintypes.HWND, ctypes.c_uint,
-                                    ctypes.c_void_p, ctypes.c_void_p]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.SendMessageTimeoutW.restype = wintypes.LPARAM
+    user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+        wintypes.LPARAM, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
 
     class COPYDATASTRUCT(ctypes.Structure):
         _fields_ = [("dwData", ctypes.c_void_p),
@@ -915,13 +1038,7 @@ def _handoff_windows(paths):
     found = []
 
     def visit(hwnd, _lparam):
-        name = ctypes.create_unicode_buffer(256)
-        if user32.GetClassNameW(hwnd, name, 256) == 0 or name.value != "wxWindowNR":
-            return True
-        # Both properties are set on the main frame only.
-        if not user32.GetPropW(hwnd, "Instance_Hash_Minor"):
-            return True
-        if not user32.GetPropW(hwnd, "Instance_Hash_Major"):
+        if not (user32.GetPropW(hwnd, "Instance_Hash_Minor") or user32.GetPropW(hwnd, "Instance_Hash_Major")):
             return True
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -931,6 +1048,7 @@ def _handoff_windows(paths):
         return False
 
     callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(visit)
+    user32.EnumWindows.argtypes = [type(callback), wintypes.LPARAM]
     user32.EnumWindows(callback, 0)
     if not found:
         return False, "no OrcaSlicer main window found in this process"
@@ -939,7 +1057,9 @@ def _handoff_windows(paths):
                           ctypes.cast(buf, ctypes.c_void_p))
     # WM_COPYDATA blocks until the GUI thread has handled it, which is what we
     # want from a worker thread and would deadlock only on the GUI thread.
-    user32.SendMessageW(found[0], 0x004A, None, ctypes.byref(data))
+    result = ctypes.c_size_t()
+    if not user32.SendMessageTimeoutW(found[0], 0x004A, 0, ctypes.addressof(data), 2, 3000, ctypes.byref(result)):
+        return False, "OrcaSlicer did not respond to the open request"
     return True, ""
 
 
@@ -958,34 +1078,52 @@ def load_into_orca(paths):
 
 MAKERWORLD_PAGE = """
 <style>
-  body { margin: 0; padding: 14px; font-size: 13px; line-height: 1.45; }
+  :root {color-scheme: light dark}
+  * {box-sizing:border-box}
+  [hidden]{display:none!important}
+  body {margin:0 auto; max-width:920px; padding:18px; font:14px/1.5 "Segoe UI",sans-serif;
+        color:var(--orca-fg,CanvasText);background:var(--orca-bg,Canvas);overflow-wrap:anywhere}
+  #target {border-left:3px solid #149878;padding:7px 12px;background:rgba(20,152,120,.09);margin-bottom:14px}
+  #printerName {display:block}
+  #banner {margin-bottom:12px}
+  #drop {padding:24px 12px;border:1px dashed #149878;border-radius:10px}
+  #browse {background:#08745e;color:#fff;border:0}
+  #pathFallback a {color:var(--orca-accent,#10886f)}
+  body h2 {font-size:21px}
+  button,input {min-height:34px}
+  .chip {display:inline-block;width:13px;height:13px;border:1px solid #8999a8;border-radius:4px;vertical-align:middle}
+  .plate>span {min-width:0}
+  #tokenPanel,#report,#convertList {margin-top:16px}
+  summary{cursor:pointer}
+  @media(max-width:500px){body{padding:10px}.plate{flex-wrap:wrap}.row>button{flex:1 1 auto}}
+
   h2 { margin: 0 0 3px; font-size: 15px; }
   .note { margin: 0 0 12px; color: var(--orca-muted); font-size: 12px; }
   .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 4px; }
   label { display: block; font-size: 12px; color: var(--orca-muted); margin: 12px 0 4px; }
   input { flex: 1 1 200px; min-width: 0; max-width: 100%; padding: 5px 7px; font: inherit;
           color: var(--orca-fg); background: var(--orca-bg);
-          border: 1px solid var(--orca-border); border-radius: 4px; }
+          border: 1px solid var(--orca-border,rgba(128,145,160,.5)); border-radius: 4px; }
   body button { padding: 5px 10px; font: inherit; cursor: pointer; border-radius: 4px;
            color: var(--orca-fg); background: var(--orca-bg);
-           border: 1px solid var(--orca-border); }
+           border: 1px solid var(--orca-border,rgba(128,145,160,.5)); }
   body button.primary { background: var(--orca-accent, #2f9e6f); border-color: transparent;
                   color: var(--orca-accent-fg, #fff); }
   body button.quiet { background: transparent; }
   body button:disabled { opacity: .55; cursor: default; }
-  .panel { border: 1px solid var(--orca-border); border-radius: 6px; padding: 10px; margin-bottom: 12px; }
+  .panel { border: 1px solid var(--orca-border,rgba(128,145,160,.5)); border-radius: 6px; padding: 10px; margin-bottom: 12px; }
   .plate { display: flex; gap: 8px; align-items: center; justify-content: space-between;
-           padding: 6px 8px; border: 1px solid var(--orca-border);
+           padding: 6px 8px; border: 1px solid var(--orca-border,rgba(128,145,160,.5));
            border-radius: 4px; margin-bottom: 5px; }
   .plate .meta { color: var(--orca-muted); font-size: 11px; white-space: nowrap; }
   #banner { display: none; margin-top: 10px; padding: 7px 9px; border-radius: 4px;
-            border: 1px solid var(--orca-border); white-space: pre-wrap; }
+            border: 1px solid var(--orca-border,rgba(128,145,160,.5)); white-space: pre-wrap; }
   #banner.err { border-color: #c0392b; }
   #banner.ok { border-color: #2f9e6f; }
   #report { font-size: 12px; }
   #report .line { margin-bottom: 3px; }
   code { font-size: 11px; word-break: break-all; }
-  .drop { border: 1px dashed var(--orca-border); border-radius: 6px; padding: 14px;
+  .drop { border: 1px dashed var(--orca-border,rgba(128,145,160,.5)); border-radius: 6px; padding: 14px;
           text-align: center; margin-bottom: 4px; }
   .drop.over { border-color: var(--orca-accent, #2f9e6f); background: rgba(47,158,111,.08); }
   details.help { margin-top: 8px; font-size: 12px; }
@@ -997,16 +1135,33 @@ MAKERWORLD_PAGE = """
   details.audit { margin: 5px 0; font-size: 12px; }
   details.audit summary { cursor: pointer; }
   .keys { max-height: 210px; overflow: auto; margin-top: 4px;
-          border: 1px solid var(--orca-border); border-radius: 4px; padding: 5px; }
+          border: 1px solid var(--orca-border,rgba(128,145,160,.5)); border-radius: 4px; padding: 5px; }
   .keys code { display: inline-block; margin: 0 4px 3px 0; }
   .meta { color: var(--orca-muted); font-size: 11px; }
 </style>
 
-<h2>3mf Converter</h2>
-<p class="note">Drop a <code>.3mf</code> on this tab and it is rebuilt for the printer
-selected in OrcaSlicer: the designer's layers, walls, infill, supports and temperatures
-are kept, their machine is replaced. It then opens here, ready to slice. A MakerWorld
-link works too &mdash; that path needs a token, a local file never does.</p>
+<h2>3MF Converter</h2>
+<p class="note">Keep the model, colors and print settings. Use the printer selected in Prepare.</p>
+<div id="target">Target printer <strong id="printerName">Select a printer in Prepare</strong></div>
+<div id="banner" role="status" aria-live="polite"></div>
+
+<div id="drop" class="drop">
+  <div><b>Drop a 3MF project here</b>, or
+    <button id="browse" class="quiet">choose a file</button></div>
+  <div class="note" style="margin:6px 0 0">Creates a separate local copy. Your original stays unchanged.</div>
+  <input id="file" type="file" accept=".3mf" style="display:none">
+</div>
+
+<!-- Out of the way, and reachable only if the two routes above fail. A webview
+     that does not forward file drops or open a file dialog leaves a path as the
+     only way in, and that is rare enough not to deserve space on the tab. -->
+<p class="note" id="pathFallback" style="margin:6px 0 0">
+  <a href="#" id="showPath">Paste a file path</a></p>
+<div class="row" id="pathRow" hidden style="margin-top:6px">
+  <input id="path" type="text" placeholder="full path to a .3mf">
+  <button id="convertPath">Convert &amp; open</button>
+</div>
+
 
 <label for="url">MakerWorld link</label>
 <div class="row">
@@ -1049,25 +1204,6 @@ link works too &mdash; that path needs a token, a local file never does.</p>
   <div id="plates"></div>
 </div>
 
-<label>A .3mf on this machine</label>
-<div id="drop" class="drop">
-  <div><b>Drop it on this box</b>, or
-    <button id="browse" class="quiet">choose a file</button></div>
-  <div class="note" style="margin:6px 0 0">Read here and converted in place &mdash;
-  nothing is uploaded anywhere.</div>
-  <input id="file" type="file" accept=".3mf" style="display:none">
-</div>
-
-<!-- Out of the way, and reachable only if the two routes above fail. A webview
-     that does not forward file drops or open a file dialog leaves a path as the
-     only way in, and that is rare enough not to deserve space on the tab. -->
-<p class="note" id="pathFallback" style="margin:6px 0 0">Neither working?
-  <a href="#" id="showPath">Paste a path instead.</a></p>
-<div class="row" id="pathRow" hidden style="margin-top:6px">
-  <input id="path" type="text" placeholder="full path to a .3mf">
-  <button id="convertPath">Convert &amp; open</button>
-</div>
-
 <div id="report" class="panel" hidden></div>
 
 <div id="convertList" class="panel" hidden>
@@ -1076,7 +1212,7 @@ link works too &mdash; that path needs a token, a local file never does.</p>
     find it</span></div>
   <div id="convFiles"></div>
 </div>
-<div id="banner"></div>
+
 
 <script>
 (function () {
@@ -1091,7 +1227,7 @@ link works too &mdash; that path needs a token, a local file never does.</p>
 
   function post(message) {
     try { orca.postMessage(message); }
-    catch (e) { showBanner("Could not reach the plugin: " + e, "err"); }
+    catch (e) { setBusy(false); showBanner("Could not reach the plugin: " + e, "err"); }
   }
 
   function showBanner(text, kind) {
@@ -1117,6 +1253,8 @@ link works too &mdash; that path needs a token, a local file never does.</p>
     var resolve = $("resolve"), convert = $("convertPath");
     if (resolve) resolve.disabled = on;
     if (convert) convert.disabled = on;
+    document.querySelectorAll("#browse,#saveToken,#plates button,#convFiles button").forEach(b=>b.disabled=on);
+    if(on) $("report").hidden=true;
     if (on) showBanner(what || "Working...", "");
   }
 
@@ -1161,9 +1299,7 @@ link works too &mdash; that path needs a token, a local file never does.</p>
 
   // Attribute values need the quote escaped too, and esc() only handles the
   // markup characters.
-  function attr(text) {
-    return esc(text).replace(/"/g, "&quot;");
-  }
+
 
   function renderFiles(message) {
     var box = $("convFiles");
@@ -1204,7 +1340,7 @@ link works too &mdash; that path needs a token, a local file never does.</p>
       "<b>" + r.kept + "</b> settings kept from the designer" +
         (kept ? " (including " + kept + ")" : ""),
       "<b>" + r.replaced + "</b> taken from your printer, <b>" + (r.relabelled || 0) +
-        "</b> pointed at your own presets, <b>" + r.dropped +
+        "</b> updated for compatibility, <b>" + r.dropped +
         "</b> reset to OrcaSlicer's defaults"
     ];
 
@@ -1223,11 +1359,11 @@ link works too &mdash; that path needs a token, a local file never does.</p>
 
     var filaments = r.filaments || [];
     if (filaments.length) {
-      lines.push("<b>" + filaments.length + "</b> tool" +
+      lines.push("<b>" + filaments.length + "</b> filament slot" +
                  (filaments.length === 1 ? "" : "s") + " after conversion:");
       filaments.forEach(function (f) {
-        lines.push("&nbsp;&nbsp;tool " + f.tool + " &mdash; " + esc(f.type || "?") +
-                   (f.colour ? " " + esc(f.colour) : "") +
+        lines.push("&nbsp;&nbsp;Slot " + f.tool + " &mdash; " + esc(f.type || "?") +
+                   (f.colour ? (/^#[0-9a-f]{6,8}$/i.test(f.colour) ? ' <i class="chip" style="background:'+f.colour+'"></i> ' : " ") + esc(f.colour) : "") +
                    (f.profile ? " <code>" + esc(f.profile) + "</code>" : ""));
       });
     }
@@ -1260,7 +1396,7 @@ link works too &mdash; that path needs a token, a local file never does.</p>
     // The counts above are only trustworthy if the lists behind them can be
     // read, so every one of them opens.
     html += keyBox("Kept from the designer", r.kept_keys);
-    html += keyBox("Pointed at your own presets", r.relabelled_keys);
+    html += keyBox("Updated for compatibility", r.relabelled_keys);
     html += keyBox("Replaced by your printer", r.replaced_keys);
     html += keyBox("Reset to OrcaSlicer's defaults", r.dropped_keys);
     html += keyBox("Removed: printer connection settings", r.stripped_keys);
@@ -1277,9 +1413,9 @@ link works too &mdash; that path needs a token, a local file never does.</p>
           $("token").placeholder = "(saved)";
           // Otherwise the confirmation is inside a closed panel, which reads as
           // nothing having been saved.
-          if ($("tokenPanel")) $("tokenPanel").open = true;
+          if ($("tokenPanel") && $("token").value) $("tokenPanel").open = true;
         }
-        if (message.printer) showBanner("Converting for: " + message.printer, "");
+        if (message.printer) $("printerName").textContent=message.printer;
         break;
       case "resolved":
         setBusy(false);
@@ -1293,7 +1429,7 @@ link works too &mdash; that path needs a token, a local file never does.</p>
         // One message, not two: a follow-up line would replace this one before it
         // could be read.
         if (message.opened) {
-          showBanner("Opened in OrcaSlicer - slice it and use Send to printer.", "ok");
+          showBanner("Saved. Check the filament assignments and preview the slice in OrcaSlicer.", "ok");
         } else {
           showBanner("Converted and saved, but it could not be opened for you (" +
                      message.detail + ").\\nOpen it yourself with File \\u2192 " +
@@ -1349,6 +1485,7 @@ link works too &mdash; that path needs a token, a local file never does.</p>
            title: button.getAttribute("data-title") });
   });
   function convertFromPath() {
+    if (busy) return;
     var path = $("path") ? $("path").value.trim() : "";
     if (!path) { showBanner("Give the full path to a .3mf file.", "err"); return; }
     setBusy(true, "Reading and converting...");
@@ -1374,22 +1511,28 @@ link works too &mdash; that path needs a token, a local file never does.</p>
   // so the file is base64-encoded and handed to the plugin, which converts it
   // exactly as it would a typed path.
   function readPicked(file) {
-    if (!file) return;
+    if (!file || busy) return;
+    if(file.size>96*1024*1024){
+      $("pathRow").hidden=false;
+      showBanner("For files over 96 MB, paste the full path below.", "err");
+      return;
+    }
     if (String(file.name || "").toLowerCase().slice(-4) !== ".3mf") {
       showBanner("That is not a .3mf file: " + (file.name || "unknown"), "err");
       return;
     }
+    setBusy(true, "Reading " + file.name + "...");
     var reader = new FileReader();
     reader.onload = function () {
       var text = String(reader.result || "");
       var comma = text.indexOf(",");
-      if (comma < 0) { showBanner("Could not read that file.", "err"); return; }
+      if (comma < 0) { setBusy(false); showBanner("Could not read that file.", "err"); return; }
       setBusy(true, "Converting " + file.name + "...");
       post({ type: "convert_data", name: file.name, data: text.slice(comma + 1) });
     };
-    reader.onerror = function () { showBanner("Could not read that file.", "err"); };
+    reader.onerror = reader.onabort = function () { setBusy(false); showBanner("Could not read that file.", "err"); };
     try { reader.readAsDataURL(file); }
-    catch (e) { showBanner("Could not read that file: " + e, "err"); }
+    catch (e) { setBusy(false); showBanner("Could not read that file: " + e, "err"); }
   }
 
   if ($("drop")) {
@@ -1419,6 +1562,7 @@ link works too &mdash; that path needs a token, a local file never does.</p>
     $("file").addEventListener("change", function (e) {
       var files = e.target.files;
       if (files && files.length) readPicked(files[0]);
+      e.target.value = "";
     });
   }
 
@@ -1441,8 +1585,8 @@ link works too &mdash; that path needs a token, a local file never does.</p>
 
 def safe_filename(text, fallback="project"):
     """A filename built from a model title, with nothing the OS can object to."""
-    cleaned = re.sub(r"[^A-Za-z0-9 ._-]+", "", str(text or "")).strip(" .")
-    return (cleaned or fallback)[:80]
+    cleaned = re.sub(r"[^\w .()-]+", "", str(text or "")).strip(" .")
+    return (cleaned or fallback)[:80].rstrip(" .")
 
 
 class MakerWorldPage(orca.pages.PagesPluginCapabilityBase):
@@ -1512,10 +1656,14 @@ class MakerWorldPage(orca.pages.PagesPluginCapabilityBase):
 
     def _resolve(self, msg):
         _, design_id = parse_makerworld_url(msg.get("url"))
-        details = fetch_design(design_id)
-        self.post_message({"type": "resolved",
-                           "title": details.get("title") or "",
-                           "plates": design_plates(details)})
+        def lookup():
+            try:
+                details = fetch_design(design_id)
+                self.post_message({"type": "resolved", "title": details.get("title") or "",
+                                   "plates": design_plates(details)})
+            except Exception as exc:
+                self.post_message({"type": "error", "message": str(exc)})
+        threading.Thread(target=lookup, daemon=True).start()
 
     def _fetch(self, msg):
         instance_id = msg.get("instance_id")
@@ -1524,12 +1672,12 @@ class MakerWorldPage(orca.pages.PagesPluginCapabilityBase):
         title = msg.get("title") or "makerworld"
         token = load_settings().get("bambu_token")
         threading.Thread(target=self._fetch_worker,
-                         args=(instance_id, title, token), daemon=True).start()
+                         args=(instance_id, title, token, (*machine_snapshot(), selected_filaments())), daemon=True).start()
 
-    def _fetch_worker(self, instance_id, title, token):
+    def _fetch_worker(self, instance_id, title, token, snapshot):
         try:
             blob, name = fetch_instance_3mf(instance_id, token)
-            self._convert_and_open(blob, title or name)
+            self._convert_and_open(blob, title or name, snapshot)
         except TokenNeeded as exc:
             # This runs off the main thread, so it has to classify its own failure
             # rather than leaving it to the message handler.
@@ -1553,7 +1701,7 @@ class MakerWorldPage(orca.pages.PagesPluginCapabilityBase):
             raise MakerWorldError(f"Could not read {path}: {exc}") from exc
         title = os.path.splitext(os.path.basename(path))[0]
         threading.Thread(target=self._convert_and_open,
-                         args=(blob, title), daemon=True).start()
+                         args=(blob, title, (*machine_snapshot(), selected_filaments())), daemon=True).start()
 
     def _convert_data(self, msg):
         """A file the page read for the user, by drop or by picker.
@@ -1565,11 +1713,11 @@ class MakerWorldPage(orca.pages.PagesPluginCapabilityBase):
         data = msg.get("data") or ""
         if len(data) > MAX_UPLOAD_B64:
             raise MakerWorldError(
-                f"That file is larger than {MAX_UPLOAD_B64 // (1024 * 1024)} MB, "
+                f"That file is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB, "
                 "which is more than this route can carry. Save it to disk and "
                 "convert it by path instead.")
         try:
-            blob = base64.b64decode(data)
+            blob = base64.b64decode(data, validate=True)
         except Exception as exc:
             raise MakerWorldError(f"Could not read the file: {exc}") from exc
         if not blob:
@@ -1577,7 +1725,7 @@ class MakerWorldPage(orca.pages.PagesPluginCapabilityBase):
         stem = os.path.splitext(os.path.basename(str(msg.get("name") or "project")))[0]
         self._ensure_dirs()
         threading.Thread(target=self._convert_and_open,
-                         args=(blob, safe_filename(stem, "project")),
+                         args=(blob, safe_filename(stem, "project"), (*machine_snapshot(), selected_filaments())),
                          daemon=True).start()
 
     # -- shared ------------------------------------------------------------- #
@@ -1638,15 +1786,31 @@ class MakerWorldPage(orca.pages.PagesPluginCapabilityBase):
         except Exception:
             return ""
 
-    def _convert_and_open(self, blob, title):
+    def _convert_and_open(self, blob, title, snapshot=None):
         try:
-            converted, report, printer = convert_3mf(blob)
+            converted, report, printer = convert_3mf(blob, snapshot)
             self._ensure_dirs()
-            out = os.path.join(CONVERTED_DIR, safe_filename(
-                f"{title} - {printer}") + ".3mf")
-            with open(out, "wb") as handle:
-                handle.write(converted)
-            opened, detail = load_into_orca([out])
+            base = safe_filename(f"{title} - {printer}")[:max(12, 237-len(CONVERTED_DIR))]
+            for n in range(1, 10001):
+                suffix = "" if n == 1 else f" ({n})"
+                out = os.path.join(CONVERTED_DIR, base + suffix + ".3mf")
+                try:
+                    handle = open(out, "xb")
+                except FileExistsError:
+                    continue
+                try:
+                    with handle:
+                        handle.write(converted)
+                except Exception:
+                    os.remove(out)
+                    raise
+                break
+            else:
+                raise MakerWorldError("No free output filename. Rename the project and retry.")
+            try:
+                opened, detail = load_into_orca([out])
+            except Exception as exc:
+                opened, detail = False, str(exc)
             self.post_message({"type": "report", "report": report, "path": out,
                                "opened": bool(opened), "detail": detail})
         except MakerWorldError as exc:
