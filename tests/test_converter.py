@@ -264,6 +264,18 @@ def main():
               plugin._fit_extruder(["a", "b"], ["x", "y"], 2) == ["a", "b"], "")
 
         print()
+        check("comma-separated nozzle values preserve all four tools",
+              plugin.tool_count({"nozzle_diameter": ["0.4,0.4,0.4,0.4"]}) == 4)
+        check("point vectors remain separate bed coordinates",
+              plugin.normalized({"printable_area": "0x0,256x0,256x256,0x256"})["printable_area"]
+              == ["0x0", "256x0", "256x256", "0x256"])
+        mixed = plugin.identity_for(PRINTER_NAME, MACHINE, {"filament_type": ["PLA", "PETG"]},
+                                    [("PETG", "Local PETG"), ("PLA", "Local PLA")])
+        check("active profiles match filament material even when order differs",
+              mixed["filament_settings_id"] == ["Local PLA", "Local PETG"])
+        check("a short mixed array keeps its distinct values",
+              plugin._fit_extruder(["a", "b"], [], 3) == ["a", "b", "b"])
+
         print("Converting a MakerWorld project")
         source = build_project(os.path.join(workdir, "mw.3mf"))
         with open(source, "rb") as handle:
@@ -290,10 +302,10 @@ def main():
         check("the bed height follows the printer, not the designer",
               config["printable_height"] == "256", str(config.get("printable_height")))
         check("the designer's extruder offset does not survive",
-              config["extruder_offset"] == ["0x0"], str(config.get("extruder_offset")))
-        check("per-extruder arrays are resized to the project's own count",
-              config["nozzle_diameter"] == ["0.4"]
-              and config["retraction_length"] == ["0.8"], "")
+              config["extruder_offset"] == MACHINE["extruder_offset"], str(config.get("extruder_offset")))
+        check("per-extruder arrays preserve the target printer tool count",
+              config["nozzle_diameter"] == ["0.4"] * 4
+              and config["retraction_length"] == ["0.8"] * 4, "")
         check("a machine key the printer leaves default is dropped, not kept",
               "bed_mesh_probe_distance" not in config, "")
         check("the preset names resolve against the user's own profiles",
@@ -463,7 +475,7 @@ def main():
         # printer selected.
         orca_stub.install_preset_bundle(fake_orca.FakePresetBundle(
             printers=[fake_orca.FakePreset(PRINTER_NAME)],
-            current=fake_orca.FakePreset(PRINTER_NAME)))
+            current=fake_orca.FakePreset(PRINTER_NAME, nozzle_diameter=["0.4"])))
 
         # What the review flagged: the plugin reads OrcaSlicer's printer preset,
         # and that preset also holds the printer's address and credentials. It
@@ -803,7 +815,8 @@ def main():
         report_message = [m for m in inbox if m.get("type") == "report"][-1]
         check("converting posts a single report carrying the outcome",
               report_message["opened"] is False
-              and "dbus" in report_message["detail"].lower()
+              and ("dbus" in report_message["detail"].lower()
+                   or (sys.platform == "win32" and "no OrcaSlicer main window" in report_message["detail"]))
               or report_message["opened"] is True, str(report_message["detail"])[:60])
         check("the converted file lands in the plugin's own directory",
               os.path.dirname(report_message["path"]) == out_dir, report_message["path"])
